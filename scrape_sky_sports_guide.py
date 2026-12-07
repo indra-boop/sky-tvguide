@@ -99,6 +99,25 @@ class SkyGuideError(RuntimeError):
     """Raised when the Sky guide API returns unusable data."""
 
 
+class IncompleteProgrammeError(SkyGuideError):
+    """A timed slot without a usable programme or an explicit source gap."""
+
+    def __init__(self, reason: str, target_date: date, channel_id: str, slot: dict[str, Any]):
+        detail = {
+            "slot_id": str(slot.get("id") or "")[:120],
+            "start_utc": _format_utc(slot["startMs"]),
+            "end_utc": _format_utc(slot["endMs"]),
+            "live": slot.get("live") if isinstance(slot.get("live"), bool) else None,
+            "programme_state": (
+                "missing" if "programme" not in slot else
+                "null" if slot["programme"] is None else
+                "object" if isinstance(slot["programme"], dict) else "invalid"
+            ),
+        }
+        super().__init__(f"{reason} for {target_date} channel {channel_id[:80]!r}: "
+                         + json.dumps(detail, separators=(",", ":")))
+
+
 def _post_graphql(
     query: str,
     variables: dict[str, Any] | None = None,
@@ -288,6 +307,26 @@ def _scrape_day(
         {"id": sports_group_id, "date": target_date.isoformat()},
         debug=debug,
     )
+    try:
+        return _parse_day(data, target_date, debug=debug, expected_channel_ids=expected_channel_ids)
+    except IncompleteProgrammeError as error:
+        print(f"[warning] {error}; retrying the guide date once in 2s", file=sys.stderr)
+        time.sleep(2)
+        retry = _post_graphql(
+            CHANNEL_GROUP_QUERY,
+            {"id": sports_group_id, "date": target_date.isoformat()},
+            debug=debug,
+        )
+        return _parse_day(retry, target_date, debug=debug, expected_channel_ids=expected_channel_ids)
+
+
+def _parse_day(
+    data: dict[str, Any],
+    target_date: date,
+    *,
+    debug: bool = False,
+    expected_channel_ids: set[str] | None = None,
+) -> list[dict[str, str]]:
     experience = data.get("experience")
     group = experience.get("channelGroup") if isinstance(experience, dict) else None
     if not isinstance(group, dict):
@@ -348,10 +387,10 @@ def _scrape_day(
                 continue
             programme = slot.get("programme")
             if not isinstance(programme, dict):
-                raise SkyGuideError(f"Missing programme for {target_date} channel {channel_id}")
+                raise IncompleteProgrammeError("Missing programme", target_date, channel_id, slot)
             title = str(programme.get("title") or "").strip()
             if not title:
-                raise SkyGuideError(f"Missing programme title for {target_date} channel {channel_id}")
+                raise IncompleteProgrammeError("Missing programme title", target_date, channel_id, slot)
             extras = _slot_extras(slot, programme)
 
             rows.append(

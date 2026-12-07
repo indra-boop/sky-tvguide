@@ -312,9 +312,38 @@ class WindowIngestTests(unittest.TestCase):
         for change in [{'id': 'SPT2-unknown'}, {'id': 'SPT2-gap-2026-12-06'},
                        {'live': True}, {'endMs': gap['startMs']}]:
             response['experience']['channelGroup']['channels'][1]['slotsForDay']['slots'] = [{**gap, **change}]
-            with self.subTest(change=change), patch.object(scrape, '_post_graphql', return_value=response):
+            with self.subTest(change=change), patch.object(scrape, '_post_graphql', return_value=response), patch.object(scrape.time, 'sleep'):
                 with self.assertRaises(scrape.SkyGuideError):
                     scrape._scrape_day('sports', date(2026, 12, 5))
+
+    def test_retry_recovers_only_from_a_complete_second_response(self):
+        valid = self.source_response()
+        broken = copy.deepcopy(valid)
+        slots = broken['experience']['channelGroup']['channels'][1]['slotsForDay']['slots']
+        slots[0].update(id='IBMS_test', programme=None, live=False)
+        expected = {'SPT1', 'SPT2'}
+        with patch.object(scrape, '_post_graphql', side_effect=[broken, valid]) as fetch, patch.object(scrape.time, 'sleep') as sleep:
+            rows = scrape._scrape_day('sports', self.start, expected_channel_ids=expected)
+        self.assertEqual(['SPT1', 'SPT2'], [row['channel_id'] for row in rows])
+        self.assertEqual(2, fetch.call_count)
+        self.assertEqual(fetch.call_args_list[0], fetch.call_args_list[1])
+        sleep.assert_called_once_with(2)
+
+    def test_persistent_non_gap_null_writes_no_csv_and_reports_slot(self):
+        valid = self.source_response()
+        broken = copy.deepcopy(valid)
+        slots = broken['experience']['channelGroup']['channels'][1]['slotsForDay']['slots']
+        slots[0].update(id='IBMS_test', programme=None, live=False)
+        path = Path(self.folder.name) / 'persistent-null.csv'
+        with patch.object(scrape, '_find_sports_group_id', return_value='sports'), patch.object(scrape, '_post_graphql', side_effect=[valid, broken, broken]) as fetch, patch.object(scrape.time, 'sleep'), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(scrape.IncompleteProgrammeError) as raised:
+                scrape.scrape(str(path), days=2, start_date=self.start)
+        self.assertEqual(3, fetch.call_count)
+        self.assertFalse(path.exists())
+        self.assertIn('"slot_id":"IBMS_test"', str(raised.exception))
+        self.assertIn('"programme_state":"null"', str(raised.exception))
+        self.assertIn('"start_utc":', str(raised.exception))
+        self.assertIn('"end_utc":', str(raised.exception))
 
 
 if __name__ == '__main__':
