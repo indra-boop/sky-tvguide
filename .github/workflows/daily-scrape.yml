@@ -52,21 +52,17 @@ jobs:
         run: |
           python - <<'PY'
           import os
-          from datetime import datetime, timedelta
+          from datetime import datetime
           from zoneinfo import ZoneInfo
           start = datetime.now(ZoneInfo('Asia/Makassar')).date()
-          # NZ midnight is earlier than WITA midnight: the ninth guide date
-          # supplies the final WITA evening without publishing partial edge days.
-          end = start + timedelta(days=8)
           with open(os.environ['GITHUB_ENV'], 'a') as output:
               output.write(f'SKY_WINDOW_START={start}\n')
-              output.write(f'SKY_WINDOW_CSV=sports_{start}_to_{end}.csv\n')
           PY
 
-      - name: Run scraper for nine adjacent NZ guide dates
+      - name: Collect a complete WITA window (up to eight days)
         run: >-
-          python scrape_sky_sports_guide.py --debug --days 9
-          --start-date "$SKY_WINDOW_START" --output "$SKY_WINDOW_CSV"
+          python collect_window.py --debug --start-date "$SKY_WINDOW_START"
+          --github-env "$GITHUB_ENV"
 
       - name: Export standard results CSV
         run: |
@@ -76,13 +72,13 @@ jobs:
       - name: Validate every WITA batch before ingest
         run: >-
           python ingest_window_to_dashboard.py --csv "$SKY_WINDOW_CSV"
-          --start-date "$SKY_WINDOW_START" --days 8 --dry-run
+          --start-date "$SKY_WINDOW_START" --days "$SKY_WINDOW_DAYS" --dry-run
 
       - name: Ingest to dashboard aggregator
         if: ${{ !inputs.skip_ingest }}
         run: >-
           python ingest_window_to_dashboard.py --csv "$SKY_WINDOW_CSV"
-          --start-date "$SKY_WINDOW_START" --days 8
+          --start-date "$SKY_WINDOW_START" --days "$SKY_WINDOW_DAYS"
 
       - name: Upload diagnostics if scraper fails
         if: failure()
@@ -92,6 +88,11 @@ jobs:
           path: debug_artifacts/
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Report shortened upstream horizon
+        if: ${{ env.SKY_WINDOW_DEGRADED == 'true' }}
+        run: |
+          echo "Sky EPG DEGRADED: ${SKY_WINDOW_DAYS}/8 complete WITA days; later days were not ingested." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit CSV if changed
         run: |
