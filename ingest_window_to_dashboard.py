@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+from time import sleep
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -122,6 +123,10 @@ def plan_batches(
     return planned
 
 
+class ProbeUnavailable(IngestError):
+    """Read-only probe failed before any dashboard writes."""
+
+
 def assert_compatible_aggregator(ingest_url: str) -> None:
     """Read-only compatibility check; no bearer token is sent to the public schedule API."""
     parsed = urlsplit(ingest_url)
@@ -136,10 +141,23 @@ def assert_compatible_aggregator(ingest_url: str) -> None:
             raise IngestError("Compatibility response exceeds byte limit")
         payload = json.loads(body)
     except Exception as error:
-        raise IngestError(f"Aggregator compatibility check failed ({type(error).__name__}); no ingest") from error
+        raise ProbeUnavailable(f"Aggregator compatibility check failed ({type(error).__name__}); no ingest") from error
     capabilities = payload.get("capabilities", {}) if isinstance(payload, dict) else {}
     if not isinstance(capabilities, dict) or any(capabilities.get(name) is not True for name in REQUIRED_CAPABILITIES):
-        raise IngestError("Aggregator needs skyAbsoluteUtc + ingestWindowByWitaDate capabilities; deploy/verify dependency first")
+        raise ProbeUnavailable("Aggregator needs skyAbsoluteUtc + ingestWindowByWitaDate capabilities; deploy/verify dependency first")
+
+
+def wait_for_aggregator(url: str) -> None:
+    """Retry only the unauthenticated GET, before the first snapshot is sent."""
+    for delay in (15, 45, 120, None):
+        try:
+            assert_compatible_aggregator(url)
+            return
+        except ProbeUnavailable:
+            if delay is None:
+                raise
+            print(f"Sky preflight failed. Retrying GET in {delay}s. No batches sent.", file=sys.stderr)
+            sleep(delay)
 
 
 def ingest_window(
@@ -154,7 +172,7 @@ def ingest_window(
         return summary
     if not token or not url:
         raise IngestError("DASHBOARD_INGEST_URL and DASHBOARD_INGEST_TOKEN are required")
-    assert_compatible_aggregator(url)
+    wait_for_aggregator(url)
     completed: list[str] = []
     for day, rows in batches:
         try:
