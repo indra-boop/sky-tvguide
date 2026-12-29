@@ -197,9 +197,31 @@ class WindowIngestTests(unittest.TestCase):
         post.assert_not_called()
         probe.assert_not_called()
 
+    @patch.object(window, 'sleep')
+    def test_probe_recovery_before_any_write(self, pause):
+        valid = {'capabilities': {key: True for key in window.REQUIRED_CAPABILITIES}}
+        responses = [TimeoutError(), io.BytesIO(b'{}'), io.BytesIO(json.dumps(valid).encode())]
+        with patch.object(window, 'urlopen', side_effect=responses) as probe, patch.object(window, '_post') as post:
+            window.wait_for_aggregator('https://example.invalid/api/ingest/v2')
+            self.assertEqual(probe.call_count, 3)
+            self.assertEqual([c.args[0] for c in pause.call_args_list], [15, 45])
+            post.assert_not_called()
+
+    @patch.object(window, 'sleep')
+    def test_probe_exhaustion_and_invalid_endpoint(self, pause):
+        with patch.object(window, 'urlopen', side_effect=TimeoutError) as probe:
+            with self.assertRaises(window.IngestError):
+                window.wait_for_aggregator('https://example.invalid/bad')
+            pause.assert_not_called()
+            with self.assertRaises(window.IngestError):
+                window.wait_for_aggregator('https://example.invalid/api/ingest/v2')
+            self.assertEqual(probe.call_count, 4)
+            self.assertEqual(pause.call_count, 3)
+
+    @patch.object(window, 'sleep', lambda _: None)
     def test_missing_capabilities_and_failed_probe_never_post(self):
         for body in [{}, {'capabilities': {'skyAbsoluteUtc': True, 'ingestWindowByWitaDate': False}}, {'capabilities': []}]:
-            with patch.object(window, 'urlopen', return_value=io.BytesIO(json.dumps(body).encode())), patch.object(window, '_post') as post:
+            with patch.object(window, 'urlopen', side_effect=lambda *a, **kw: io.BytesIO(json.dumps(body).encode())), patch.object(window, '_post') as post:
                 with self.assertRaisesRegex(window.IngestError, 'capabilities'):
                     window.ingest_window(self.write(), self.start, 8, url='https://example.invalid/api/ingest/v2', token='synthetic-test', min_rows_per_guide=1)
                 post.assert_not_called()
